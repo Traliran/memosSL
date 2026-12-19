@@ -161,7 +161,7 @@ func (a *App) buildWindow() {
 	a.window = adw.NewApplicationWindow(&a.application.Application)
 	a.window.SetTitle("memosSL")
 	a.window.SetDefaultSize(760, 820)
-	a.window.SetIconName("accessories-text-editor-symbolic")
+	a.window.SetIconName("io.github.traliran.memossl")
 
 	a.toast = adw.NewToastOverlay()
 	toolbar := adw.NewToolbarView()

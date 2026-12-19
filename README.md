@@ -61,12 +61,18 @@ sudo pacman -S go gcc pkgconf gtk4 libadwaita
 
 ```sh
 make
-sudo make install     # installs /usr/local/bin/memosSL
-sudo make uninstall   # removes /usr/local/bin/memosSL
+sudo make install     # installs binary, desktop entry, and icon
+sudo make uninstall   # removes installed files
 make clean
 ```
 
-The build runs `go build -ldflags="-s -w"` and produces the `memosSL` binary in the repository root. `PREFIX` and `DESTDIR` are supported by the `Makefile` for packaging.
+The build runs `go build -ldflags="-s -w"` and produces the `memosSL` binary in the repository root. `make install` installs the existing binary without rebuilding it when it is already present; otherwise it builds it first. It installs:
+
+- `/usr/local/bin/memosSL`
+- `/usr/local/share/applications/io.github.traliran.memossl.desktop`
+- `/usr/local/share/icons/hicolor/scalable/apps/io.github.traliran.memossl.svg`
+
+`PREFIX` and `DESTDIR` are supported by the `Makefile` for packaging.
 
 ## First run
 
@@ -136,6 +142,9 @@ The SQLite cache is stored at `~/.local/share/gtk-memos/cache.db` (honouring `$X
 ├── Makefile        # build/install/uninstall/clean targets
 ├── README.md       # project documentation
 ├── api.go          # Memos v1 HTTP client
+├── data/
+│   ├── io.github.traliran.memossl.desktop # desktop launcher
+│   └── io.github.traliran.memossl.svg     # application icon
 ├── config.go       # config file, env fallbacks, validation
 ├── db.go           # SQLite cache and pending queue
 ├── go.mod          # Go module definition

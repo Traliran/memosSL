@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=memosSL
+Comment=Native GTK 4 client for Memos
+Exec=memosSL
+Icon=io.github.traliran.memossl
+Terminal=false
+Categories=Utility;Network;
+StartupNotify=true
+StartupWMClass=io.github.traliran.memossl
