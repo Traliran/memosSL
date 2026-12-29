@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -44,18 +46,20 @@ type App struct {
 	// api is nil until valid credentials are available.
 	api *apiClient
 
-	toast        *adw.ToastOverlay
-	refreshBtn   *gtk.Button
-	spinner      *gtk.Spinner
-	searchToggle *gtk.ToggleButton
-	searchBar    *gtk.SearchBar
-	searchEntry  *gtk.SearchEntry
-	feedList     *gtk.ListBox
-	placeholder  *gtk.Label
-	loadMoreBtn  *gtk.Button
-	composer     *gtk.TextView
-	visibility   *gtk.DropDown
-	postBtn      *gtk.Button
+	toast               *adw.ToastOverlay
+	refreshBtn          *gtk.Button
+	spinner             *gtk.Spinner
+	searchToggle        *gtk.ToggleButton
+	searchBar           *gtk.SearchBar
+	searchEntry         *gtk.SearchEntry
+	feedList            *gtk.ListBox
+	placeholder         *gtk.Label
+	loadMoreBtn         *gtk.Button
+	composer            *gtk.TextView
+	composerPreviews    *gtk.FlowBox
+	composerAttachments []PendingAttachment
+	visibility          *gtk.DropDown
+	postBtn             *gtk.Button
 
 	actionGroup *gio.SimpleActionGroup
 
@@ -253,6 +257,9 @@ func (a *App) buildWindow() {
 			a.submitMemo()
 			return true
 		}
+		if keyval == gdk.KEY_v && state&gdk.ControlMask != 0 {
+			return a.pasteImageFromClipboard()
+		}
 		return false
 	})
 	a.composer.AddController(composerKey)
@@ -264,6 +271,15 @@ func (a *App) buildWindow() {
 	composerScroll.SetChild(a.composer)
 	composerCard.Append(composerScroll)
 
+	a.composerPreviews = gtk.NewFlowBox()
+	a.composerPreviews.SetSelectionMode(gtk.SelectionNone)
+	a.composerPreviews.SetColumnSpacing(8)
+	a.composerPreviews.SetRowSpacing(8)
+	a.composerPreviews.SetMarginStart(10)
+	a.composerPreviews.SetMarginEnd(10)
+	a.composerPreviews.SetVisible(false)
+	composerCard.Append(a.composerPreviews)
+
 	composerBar := gtk.NewBox(gtk.OrientationHorizontal, 8)
 	composerBar.SetMarginStart(10)
 	composerBar.SetMarginEnd(10)
@@ -273,6 +289,12 @@ func (a *App) buildWindow() {
 	a.visibility.SetTooltipText("Visibility")
 	a.visibility.SetSelected(0)
 	composerBar.Append(a.visibility)
+
+	attachBtn := gtk.NewButtonFromIconName("image-x-generic-symbolic")
+	attachBtn.SetTooltipText("Attach image")
+	attachBtn.AddCSSClass("flat")
+	attachBtn.ConnectClicked(func() { a.chooseComposerImage() })
+	composerBar.Append(attachBtn)
 
 	composerSpacer := gtk.NewBox(gtk.OrientationHorizontal, 0)
 	composerSpacer.SetHExpand(true)
@@ -491,34 +513,291 @@ func (a *App) buildMemoRow(memo Memo) *gtk.ListBoxRow {
 	}
 	box.Append(header)
 
-	body := gtk.NewLabel("")
-	body.SetUseMarkup(true)
-	body.SetMarkup(markdownToPango(memo.Content))
-	body.SetWrap(true)
-	body.SetWrapMode(pango.WrapWordChar)
-	body.SetSelectable(true)
-	body.SetXAlign(0)
-	body.SetHAlign(gtk.AlignFill)
-	body.SetHExpand(true)
-	body.ConnectActivateLink(func(uri string) bool {
-		if strings.HasPrefix(uri, "tag:") {
-			tag := "#" + strings.TrimPrefix(uri, "tag:")
-			a.searchToggle.SetActive(true)
-			a.searchBar.SetSearchMode(true)
-			a.searchEntry.SetText(tag)
-			a.searchEntry.GrabFocus()
-			return true
-		}
-		if strings.HasPrefix(uri, "http://") || strings.HasPrefix(uri, "https://") || strings.HasPrefix(uri, "mailto:") {
-			gtk.ShowURI(&a.window.Window, uri, 0)
-			return true
-		}
-		return false
-	})
-	box.Append(body)
+	textContent := stripImageMarkdown(memo.Content)
+	if strings.TrimSpace(textContent) != "" {
+		body := gtk.NewLabel("")
+		body.SetUseMarkup(true)
+		body.SetMarkup(markdownToPango(textContent))
+		body.SetWrap(true)
+		body.SetWrapMode(pango.WrapWordChar)
+		body.SetSelectable(true)
+		body.SetXAlign(0)
+		body.SetHAlign(gtk.AlignFill)
+		body.SetHExpand(true)
+		body.ConnectActivateLink(func(uri string) bool {
+			if strings.HasPrefix(uri, "tag:") {
+				tag := "#" + strings.TrimPrefix(uri, "tag:")
+				a.searchToggle.SetActive(true)
+				a.searchBar.SetSearchMode(true)
+				a.searchEntry.SetText(tag)
+				a.searchEntry.GrabFocus()
+				return true
+			}
+			if strings.HasPrefix(uri, "http://") || strings.HasPrefix(uri, "https://") || strings.HasPrefix(uri, "mailto:") {
+				gtk.ShowURI(&a.window.Window, uri, 0)
+				return true
+			}
+			return false
+		})
+		box.Append(body)
+	}
+
+	if refs := extractImageRefs(memo.Content); len(refs) > 0 {
+		box.Append(a.buildMemoImages(refs))
+	}
 
 	row.SetChild(box)
 	return row
+}
+
+func (a *App) buildMemoImages(refs []imageRef) *gtk.FlowBox {
+	grid := gtk.NewFlowBox()
+	grid.SetSelectionMode(gtk.SelectionNone)
+	grid.SetColumnSpacing(8)
+	grid.SetRowSpacing(8)
+
+	for _, ref := range refs {
+		ref := ref
+		picture := gtk.NewPicture()
+		picture.SetSizeRequest(180, 140)
+		picture.SetContentFit(gtk.ContentFitContain)
+		picture.SetAlternativeText(ref.Alt)
+
+		var loaded *gdk.Texture
+		button := gtk.NewButton()
+		button.AddCSSClass("flat")
+		button.SetTooltipText(ref.Alt)
+		button.SetChild(picture)
+		button.ConnectClicked(func() {
+			if loaded != nil {
+				a.showImageViewer(loaded, ref.Alt)
+			}
+		})
+		grid.Append(button)
+
+		a.loadImageIntoPicture(ref.URL, picture, func(texture *gdk.Texture) {
+			loaded = texture
+		})
+	}
+	return grid
+}
+
+func (a *App) loadImageIntoPicture(rawURL string, picture *gtk.Picture, onLoaded func(*gdk.Texture)) {
+	if data, ok := readCachedImage(rawURL); ok {
+		if texture, err := gdk.NewTextureFromBytes(glib.NewBytes(data)); err == nil {
+			picture.SetPaintable(texture)
+			if onLoaded != nil {
+				onLoaded(texture)
+			}
+			return
+		}
+	}
+	go func() {
+		data, err := a.fetchImageBytes(rawURL)
+		if err != nil {
+			log.Printf("load image %s: %v", rawURL, err)
+			return
+		}
+		texture, err := gdk.NewTextureFromBytes(glib.NewBytes(data))
+		if err != nil {
+			log.Printf("decode image %s: %v", rawURL, err)
+			return
+		}
+		glib.IdleAdd(func() {
+			picture.SetPaintable(texture)
+			if onLoaded != nil {
+				onLoaded(texture)
+			}
+		})
+	}()
+}
+
+func (a *App) fetchImageBytes(rawURL string) ([]byte, error) {
+	if data, ok := readCachedImage(rawURL); ok {
+		return data, nil
+	}
+	api := a.currentAPI()
+	if api == nil {
+		return nil, fmt.Errorf("image is not cached and no server is configured")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	data, err := api.DownloadImage(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeCachedImage(rawURL, data); err != nil {
+		log.Printf("cache image %s: %v", rawURL, err)
+	}
+	return data, nil
+}
+
+func (a *App) showImageViewer(texture *gdk.Texture, title string) {
+	if title == "" {
+		title = "Image"
+	}
+	dialog := adw.NewDialog()
+	dialog.SetTitle(title)
+	dialog.SetContentWidth(800)
+	dialog.SetContentHeight(600)
+
+	toolbar := adw.NewToolbarView()
+	header := adw.NewHeaderBar()
+	header.SetShowTitle(true)
+	header.SetTitleWidget(gtk.NewLabel(title))
+
+	closeBtn := gtk.NewButton()
+	closeBtn.SetLabel("Close")
+	closeBtn.AddCSSClass("flat")
+	closeBtn.ConnectClicked(func() { dialog.Close() })
+	header.PackEnd(closeBtn)
+	toolbar.AddTopBar(header)
+
+	picture := gtk.NewPictureForPaintable(texture)
+	picture.SetContentFit(gtk.ContentFitContain)
+	picture.SetCanShrink(true)
+	picture.SetHExpand(true)
+	picture.SetVExpand(true)
+
+	scrolled := gtk.NewScrolledWindow()
+	scrolled.SetPolicy(gtk.PolicyAutomatic, gtk.PolicyAutomatic)
+	scrolled.SetVExpand(true)
+	scrolled.SetHExpand(true)
+	scrolled.SetChild(picture)
+
+	toolbar.SetContent(scrolled)
+	dialog.SetChild(toolbar)
+	dialog.Present(a.window)
+}
+
+func (a *App) chooseComposerImage() {
+	dialog := gtk.NewFileDialog()
+	dialog.SetTitle("Attach image")
+	dialog.SetModal(true)
+	filter := gtk.NewFileFilter()
+	filter.SetName("Images")
+	filter.AddMIMEType("image/*")
+	dialog.SetDefaultFilter(filter)
+
+	dialog.Open(context.Background(), &a.window.Window, func(result gio.AsyncResulter) {
+		file, err := dialog.OpenFinish(result)
+		if err != nil || file == nil {
+			return
+		}
+		path := file.Path()
+		if path == "" {
+			a.showToast("Could not read image")
+			return
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			log.Printf("read image %s: %v", path, err)
+			a.showToast("Could not read image")
+			return
+		}
+		if err := a.addComposerAttachment(filepath.Base(path), data); err != nil {
+			a.showToast("Unsupported image")
+		}
+	})
+}
+
+func (a *App) pasteImageFromClipboard() bool {
+	display := gdk.DisplayGetDefault()
+	if display == nil {
+		return false
+	}
+	clipboard := display.Clipboard()
+	if clipboard == nil {
+		return false
+	}
+	formats := clipboard.Formats()
+	if formats == nil {
+		return false
+	}
+	hasImage := false
+	for _, mime := range formats.MIMETypes() {
+		if strings.HasPrefix(strings.ToLower(mime), "image/") {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		return false
+	}
+	clipboard.ReadTextureAsync(context.Background(), func(result gio.AsyncResulter) {
+		texture, err := clipboard.ReadTextureFinish(result)
+		if err != nil || texture == nil {
+			if err != nil {
+				log.Printf("paste image: %v", err)
+			}
+			return
+		}
+		base := gdk.BaseTexture(texture)
+		if base == nil {
+			return
+		}
+		data := base.SaveToPNGBytes().Data()
+		filename := fmt.Sprintf("pasted-%d.png", time.Now().Unix())
+		if err := a.addComposerAttachment(filename, data); err != nil {
+			a.showToast("Unsupported image")
+		}
+	})
+	return true
+}
+
+func (a *App) addComposerAttachment(filename string, data []byte) error {
+	contentType, err := detectImageType(filename, data)
+	if err != nil {
+		return err
+	}
+	a.composerAttachments = append(a.composerAttachments, PendingAttachment{
+		Filename: filename,
+		Type:     contentType,
+		Data:     data,
+	})
+	a.renderComposerAttachments()
+	return nil
+}
+
+func (a *App) removeComposerAttachment(index int) {
+	if index < 0 || index >= len(a.composerAttachments) {
+		return
+	}
+	a.composerAttachments = append(a.composerAttachments[:index], a.composerAttachments[index+1:]...)
+	a.renderComposerAttachments()
+}
+
+func (a *App) renderComposerAttachments() {
+	if a.composerPreviews == nil {
+		return
+	}
+	a.composerPreviews.RemoveAll()
+	a.composerPreviews.SetVisible(len(a.composerAttachments) > 0)
+	for i, attachment := range a.composerAttachments {
+		index := i
+		item := gtk.NewBox(gtk.OrientationVertical, 4)
+
+		picture := gtk.NewPicture()
+		picture.SetSizeRequest(96, 96)
+		picture.SetContentFit(gtk.ContentFitContain)
+		picture.SetAlternativeText(attachment.Filename)
+		if texture, err := gdk.NewTextureFromBytes(glib.NewBytes(attachment.Data)); err == nil {
+			picture.SetPaintable(texture)
+		}
+		item.Append(picture)
+
+		removeBtn := gtk.NewButtonWithLabel("Remove")
+		removeBtn.AddCSSClass("flat")
+		removeBtn.ConnectClicked(func() { a.removeComposerAttachment(index) })
+		item.Append(removeBtn)
+		a.composerPreviews.Append(item)
+	}
+}
+
+func (a *App) clearComposer() {
+	a.composer.Buffer().SetText("")
+	a.composerAttachments = nil
+	a.renderComposerAttachments()
 }
 
 func (a *App) newMemoMenuButton(memo Memo) *gtk.MenuButton {
@@ -581,7 +860,33 @@ func (a *App) refreshAsync(api *apiClient) {
 			log.Printf("list pending: %v", err)
 		}
 		for _, item := range pending {
-			memo, err := api.CreateMemo(ctx, item.Content, item.Visibility)
+			content := item.Content
+			markdowns := make([]string, 0, len(item.Attachments))
+			uploadFailed := false
+			stopSync := false
+			for _, attachment := range item.Attachments {
+				uploaded, err := api.UploadAttachment(ctx, attachment.Filename, attachment.Type, attachment.Data)
+				if err != nil {
+					log.Printf("sync pending attachment #%d: %v", item.ID, err)
+					uploadFailed = true
+					if isOffline(err) {
+						stopSync = true
+					}
+					break
+				}
+				if err := writeCachedImage(uploaded.URL, attachment.Data); err != nil {
+					log.Printf("cache pending image: %v", err)
+				}
+				markdowns = append(markdowns, imageMarkdown(uploaded.Filename, uploaded.URL))
+			}
+			if uploadFailed {
+				if stopSync {
+					break
+				}
+				continue
+			}
+			content = appendAttachmentMarkdown(content, markdowns)
+			memo, err := api.CreateMemo(ctx, content, item.Visibility)
 			if err != nil {
 				log.Printf("sync pending #%d: %v", item.ID, err)
 				if isOffline(err) {
@@ -679,7 +984,8 @@ func (a *App) submitMemo() {
 	}
 	buf := a.composer.Buffer()
 	content := strings.TrimSpace(buf.Text(buf.StartIter(), buf.EndIter(), true))
-	if content == "" {
+	attachments := append([]PendingAttachment(nil), a.composerAttachments...)
+	if content == "" && len(attachments) == 0 {
 		a.showToast("Write something first")
 		return
 	}
@@ -701,14 +1007,58 @@ func (a *App) submitMemo() {
 	a.posting = true
 	a.postBtn.SetSensitive(false)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 
-		memo, err := api.CreateMemo(ctx, content, visibility)
+		markdowns := make([]string, 0, len(attachments))
+		for i, attachment := range attachments {
+			uploaded, err := api.UploadAttachment(ctx, attachment.Filename, attachment.Type, attachment.Data)
+			if err != nil {
+				if isOffline(err) {
+					if a.db != nil {
+						queuedContent := appendAttachmentMarkdown(content, markdowns)
+						if _, dbErr := a.db.AddPending(queuedContent, visibility, attachments[i:], time.Now()); dbErr != nil {
+							log.Printf("queue offline memo: %v", dbErr)
+							glib.IdleAdd(func() {
+								a.finishPost()
+								a.showToast("Offline and could not queue note")
+							})
+							return
+						}
+						glib.IdleAdd(func() {
+							a.finishPost()
+							a.clearComposer()
+							a.reloadLocal()
+							a.renderFeed()
+							a.showToast("Offline - queued for sync")
+						})
+						return
+					}
+					glib.IdleAdd(func() {
+						a.finishPost()
+						a.showToast("Offline - note was not saved")
+					})
+					return
+				}
+				log.Printf("upload attachment: %v", err)
+				glib.IdleAdd(func() {
+					a.finishPost()
+					a.showToast("Could not upload image: " + err.Error())
+				})
+				return
+			}
+			if err := writeCachedImage(uploaded.URL, attachment.Data); err != nil {
+				log.Printf("cache uploaded image: %v", err)
+			}
+			markdowns = append(markdowns, imageMarkdown(uploaded.Filename, uploaded.URL))
+		}
+
+		finalContent := appendAttachmentMarkdown(content, markdowns)
+		memo, err := api.CreateMemo(ctx, finalContent, visibility)
 		if err != nil {
 			if isOffline(err) {
 				if a.db != nil {
-					if _, dbErr := a.db.AddPending(content, visibility, time.Now()); dbErr != nil {
+					if _, dbErr := a.db.AddPending(finalContent, visibility, nil, time.Now()); dbErr != nil {
 						log.Printf("queue offline memo: %v", dbErr)
 						glib.IdleAdd(func() {
 							a.finishPost()
@@ -718,7 +1068,7 @@ func (a *App) submitMemo() {
 					}
 					glib.IdleAdd(func() {
 						a.finishPost()
-						a.composer.Buffer().SetText("")
+						a.clearComposer()
 						a.reloadLocal()
 						a.renderFeed()
 						a.showToast("Offline - queued for sync")
@@ -746,7 +1096,7 @@ func (a *App) submitMemo() {
 		}
 		glib.IdleAdd(func() {
 			a.finishPost()
-			a.composer.Buffer().SetText("")
+			a.clearComposer()
 			a.reloadLocal()
 			a.renderFeed()
 			a.showToast("Saved")

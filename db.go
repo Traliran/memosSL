@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -26,10 +27,11 @@ type Memo struct {
 
 // PendingMemo is a note queued while the server was unreachable.
 type PendingMemo struct {
-	ID         int64
-	Content    string
-	Visibility string
-	CreatedAt  time.Time
+	ID          int64
+	Content     string
+	Visibility  string
+	Attachments []PendingAttachment
+	CreatedAt   time.Time
 }
 
 // DB wraps the local SQLite cache.
@@ -74,6 +76,7 @@ func (d *DB) init() error {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			content TEXT NOT NULL,
 			visibility TEXT NOT NULL,
+			attachments TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL
 		)`,
 	}
@@ -82,7 +85,40 @@ func (d *DB) init() error {
 			return fmt.Errorf("initialize cache: %w", err)
 		}
 	}
+	if err := d.ensureColumn("pending_memos", "attachments", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate cache: %w", err)
+	}
 	return nil
+}
+
+func (d *DB) ensureColumn(table, column, ddl string) error {
+	rows, err := d.sql.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, pk int
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err = d.sql.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + ddl)
+	return err
 }
 
 func (d *DB) Close() error {
@@ -208,10 +244,18 @@ func (d *DB) LoadMemos() ([]Memo, error) {
 	return memos, rows.Err()
 }
 
-func (d *DB) AddPending(content, visibility string, createdAt time.Time) (PendingMemo, error) {
+func (d *DB) AddPending(content, visibility string, attachments []PendingAttachment, createdAt time.Time) (PendingMemo, error) {
+	storedAttachments := ""
+	if len(attachments) > 0 {
+		data, err := json.Marshal(attachments)
+		if err != nil {
+			return PendingMemo{}, err
+		}
+		storedAttachments = string(data)
+	}
 	res, err := d.sql.Exec(
-		`INSERT INTO pending_memos (content, visibility, created_at) VALUES (?, ?, ?)`,
-		content, visibility, formatStoredTime(createdAt),
+		`INSERT INTO pending_memos (content, visibility, attachments, created_at) VALUES (?, ?, ?, ?)`,
+		content, visibility, storedAttachments, formatStoredTime(createdAt),
 	)
 	if err != nil {
 		return PendingMemo{}, err
@@ -220,11 +264,17 @@ func (d *DB) AddPending(content, visibility string, createdAt time.Time) (Pendin
 	if err != nil {
 		return PendingMemo{}, err
 	}
-	return PendingMemo{ID: id, Content: content, Visibility: visibility, CreatedAt: createdAt}, nil
+	return PendingMemo{
+		ID:          id,
+		Content:     content,
+		Visibility:  visibility,
+		Attachments: attachments,
+		CreatedAt:   createdAt,
+	}, nil
 }
 
 func (d *DB) ListPending() ([]PendingMemo, error) {
-	rows, err := d.sql.Query(`SELECT id, content, visibility, created_at FROM pending_memos ORDER BY id ASC`)
+	rows, err := d.sql.Query(`SELECT id, content, visibility, attachments, created_at FROM pending_memos ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -233,9 +283,14 @@ func (d *DB) ListPending() ([]PendingMemo, error) {
 	pending := make([]PendingMemo, 0)
 	for rows.Next() {
 		var item PendingMemo
-		var createdRaw string
-		if err := rows.Scan(&item.ID, &item.Content, &item.Visibility, &createdRaw); err != nil {
+		var attachmentsRaw, createdRaw string
+		if err := rows.Scan(&item.ID, &item.Content, &item.Visibility, &attachmentsRaw, &createdRaw); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(attachmentsRaw) != "" {
+			if err := json.Unmarshal([]byte(attachmentsRaw), &item.Attachments); err != nil {
+				return nil, fmt.Errorf("parse pending attachments: %w", err)
+			}
 		}
 		item.CreatedAt = parseStoredTime(createdRaw)
 		pending = append(pending, item)
