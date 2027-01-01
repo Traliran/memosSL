@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Traliran
+
 BINARY := memosSL
 PREFIX ?= /usr/local
 BINDIR := $(PREFIX)/bin
